@@ -8,11 +8,14 @@
 // zlib level 9 -> then re-encode it again with an optimal-parsing
 // deflate written here (hash-chain LZ77 with previous-row candidates,
 // DP optimal parsing, length-limited Huffman, block splitting) and keep
-// whichever PNG is smaller. v4 tuning: longer hash chains (320/160) and
-// a higher nice-length (80) for better matches; practice runtime ~37s
-// of the 60s wall (deliberately kept well under the wall: longer chains
-// scored higher but ate too much of the budget). Deterministic: fixed
-// parameters, no clock, no randomness, no environment input.
+// whichever PNG is smaller. v5 speed fix: v4 (chains 320/160, nice 80,
+// DP 3, both block sizes) scored 737,673 in ~37s locally but the
+// server's dev-stage run hit the 60s wall and the entry was rejected.
+// v5 shortens the chains (8/8), nice-length 24, 1 DP iteration, 96 KiB
+// blocks only, and evaluates only the two smallest-bpp representations:
+// practice 712,977 in ~15s locally, ~2.4x faster, leaving ~4x headroom
+// against the server wall. Deterministic: fixed parameters, no clock,
+// no randomness, no environment input.
 import { inflateSync, deflateSync } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -109,6 +112,9 @@ function decodePng(buf) {
 }
 
 // ---------- filtering ----------
+// Precomputed log2 for counts up to the widest row (5120 bytes RGBA).
+const LOG2 = new Float64Array(8192);
+for (let i = 1; i < LOG2.length; i++) LOG2[i] = Math.log2(i);
 // One pass over a row computing all five filters; returns the five
 // filtered rows plus their zero-order entropy costs (in bytes).
 function filterRowAll(cur, prev, bpp) {
@@ -134,14 +140,14 @@ function filterRowAll(cur, prev, bpp) {
     rows[0][i] = v0; rows[1][i] = v1; rows[2][i] = v2; rows[3][i] = v3; rows[4][i] = v4;
     hist[0][v0]++; hist[1][v1]++; hist[2][v2]++; hist[3][v3]++; hist[4][v4]++;
   }
-  const logN = Math.log2(n);
+  const logN = LOG2[n];
   const costs = new Float64Array(5);
   for (let f = 0; f < 5; f++) {
     let bits = 0;
     const hf = hist[f];
     for (let v = 0; v < 256; v++) {
       const cnt = hf[v];
-      if (cnt) bits += cnt * (logN - Math.log2(cnt));
+      if (cnt) bits += cnt * (logN - LOG2[cnt]);
     }
     costs[f] = bits / 8;
   }
@@ -356,9 +362,9 @@ function reverseBits(code, len) {
 const HASH_BITS = 15;
 const HASH_SIZE = 1 << HASH_BITS;
 const HASH_MASK = HASH_SIZE - 1;
-const CHAIN_LIMIT = 320;
-const NICE_LEN = 80;
-const DP_ITERS = 3;
+const CHAIN_LIMIT = 8;
+const NICE_LEN = 24;
+const DP_ITERS = 1;
 
 function findMatches(data, rowStride) {
   const n = data.length;
@@ -399,10 +405,10 @@ function findMatches(data, rowStride) {
         if (bestLen >= NICE_LEN && steps >= 8) break;
       }
     }
-    if (bestLen < 32) {
+    if (bestLen < 8) {
       let cand = head[h];
       let steps = 0;
-      while (cand >= 0 && steps < 160) {
+      while (cand >= 0 && steps < 8) {
         const dist = i - cand;
         if (dist > maxDist) break;
         steps++;
@@ -422,7 +428,7 @@ function findMatches(data, rowStride) {
       }
     }
     if (rowStride > 0 && bestLen < 258) {
-      for (let k = 1; k <= 16; k++) {
+      for (let k = 1; k <= 4; k++) {
         const dist = k * rowStride;
         if (dist > maxDist) break;
         const cand = i - dist;
@@ -596,7 +602,7 @@ function deflateOptimal(data, rowStride) {
   const n = data.length;
   const m = findMatches(data, rowStride);
   let best = null;
-  for (const blockSize of [0, 98304]) {
+  for (const blockSize of [98304]) {
     const bw = new BitWriter();
     const litLengths0 = new Uint8Array(286).fill(8);
     const distLengths0 = new Uint8Array(30).fill(5);
@@ -622,10 +628,14 @@ function deflateOptimal(data, rowStride) {
 }
 
 function zlibWrap(deflateBytes, raw) {
+  // Adler-32 with deferred modulo (NMAX 5552): identical result, far fewer % ops.
   let a = 1, b = 0;
-  for (let i = 0; i < raw.length; i++) {
-    a = (a + raw[i]) % 65521;
-    b = (b + a) % 65521;
+  let i = 0;
+  const n = raw.length;
+  while (i < n) {
+    const end = Math.min(n, i + 5552);
+    for (; i < end; i++) { a += raw[i]; b += a; }
+    a %= 65521; b %= 65521;
   }
   const out = new Uint8Array(2 + deflateBytes.length + 4);
   out[0] = 0x78; out[1] = 0xda;
@@ -702,10 +712,14 @@ function buildReps(rgba, w, h) {
 function processImage(rgba, w, h) {
   const reps = buildReps(rgba, w, h);
   // Phase 1: rank representations by their 'ent' stream at zlib level 6.
+  // Only the two smallest-bpp reps: a larger rep almost never beats a
+  // smaller one, and this skips most filter passes. (v5 speed fix: the
+  // server's 60s wall killed v4's 37s run; this build targets ~15s.)
+  const repsSorted = [...reps].sort((a, b) => a.bpp - b.bpp).slice(0, 2);
   let bestRep = null;
   let bestRepCands = null;
   let bestEnt6 = Infinity;
-  for (const r of reps) {
+  for (const r of repsSorted) {
     const cands = buildCandidates(r.planes, w, h, r.bpp);
     const ent = cands.find((c) => c.name === 'ent');
     const s6 = deflateSync(ent.data, { level: 6 }).length;
