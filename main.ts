@@ -8,8 +8,11 @@
 // zlib level 9 -> then re-encode it again with an optimal-parsing
 // deflate written here (hash-chain LZ77 with previous-row candidates,
 // DP optimal parsing, length-limited Huffman, block splitting) and keep
-// whichever PNG is smaller. Deterministic: fixed parameters, no clock,
-// no randomness, no environment input.
+// whichever PNG is smaller. v4 tuning: longer hash chains (320/160) and
+// a higher nice-length (80) for better matches; practice runtime ~37s
+// of the 60s wall (deliberately kept well under the wall: longer chains
+// scored higher but ate too much of the budget). Deterministic: fixed
+// parameters, no clock, no randomness, no environment input.
 import { inflateSync, deflateSync } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -353,8 +356,8 @@ function reverseBits(code, len) {
 const HASH_BITS = 15;
 const HASH_SIZE = 1 << HASH_BITS;
 const HASH_MASK = HASH_SIZE - 1;
-const CHAIN_LIMIT = 256;
-const NICE_LEN = 64;
+const CHAIN_LIMIT = 320;
+const NICE_LEN = 80;
 const DP_ITERS = 3;
 
 function findMatches(data, rowStride) {
@@ -399,7 +402,7 @@ function findMatches(data, rowStride) {
     if (bestLen < 32) {
       let cand = head[h];
       let steps = 0;
-      while (cand >= 0 && steps < 128) {
+      while (cand >= 0 && steps < 160) {
         const dist = i - cand;
         if (dist > maxDist) break;
         steps++;
