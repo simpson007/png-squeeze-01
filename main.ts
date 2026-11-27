@@ -2,9 +2,10 @@
 // Reads /input/<id>/image.png (1280x720 RGBA), writes the smallest
 // lossless PNG it can to /output/<id>/image.png.
 // Strategy: decode -> analyse (palette / grey / alpha reduction) ->
-// per-row adaptive filtering (several strategies) -> zlib level 9 ->
-// keep the smallest complete PNG. Deterministic: fixed parameters,
-// no clock, no randomness.
+// per-row adaptive filtering (single pass computing all 5 filters,
+// scored by zero-order entropy) plus fixed-filter variants ->
+// zlib level 9 -> keep the smallest complete PNG. Deterministic:
+// fixed parameters, no clock, no randomness.
 import { inflateSync, deflateSync } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -100,93 +101,89 @@ function decodePng(buf) {
   return { w, h, rgba };
 }
 
-// ---------- filters ----------
-// Filter one row (raw bytes, bpp bytes per pixel) against the previous
-// raw row; returns filtered bytes (without the filter-type byte).
-function filterRow(cur, prev, bpp, f) {
+// ---------- filtering ----------
+// One pass over a row computing all five filters; returns the five
+// filtered rows plus their zero-order entropy costs (in bytes).
+function filterRowAll(cur, prev, bpp) {
   const n = cur.length;
-  const out = new Uint8Array(n);
-  if (f === 0) { out.set(cur); return out; }
-  if (f === 1) {
-    for (let i = 0; i < n; i++) out[i] = (cur[i] - (i >= bpp ? cur[i - bpp] : 0)) & 0xff;
-  } else if (f === 2) {
-    for (let i = 0; i < n; i++) out[i] = (cur[i] - (prev ? prev[i] : 0)) & 0xff;
-  } else if (f === 3) {
-    for (let i = 0; i < n; i++) {
-      const a = i >= bpp ? cur[i - bpp] : 0;
-      const b = prev ? prev[i] : 0;
-      out[i] = (cur[i] - ((a + b) >> 1)) & 0xff;
+  const rows = [new Uint8Array(n), new Uint8Array(n), new Uint8Array(n), new Uint8Array(n), new Uint8Array(n)];
+  const hist = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
+  const hasPrev = !!prev;
+  for (let i = 0; i < n; i++) {
+    const x = cur[i];
+    const a = i >= bpp ? cur[i - bpp] : 0;
+    const b = hasPrev ? prev[i] : 0;
+    const c = (i >= bpp && hasPrev) ? prev[i - bpp] : 0;
+    const p = b - c;
+    const q = a - c;
+    const r = a + b - 2 * c;
+    const pa = p < 0 ? -p : p, pb = q < 0 ? -q : q, pc = r < 0 ? -r : r;
+    const pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+    const v0 = x;
+    const v1 = (x - a) & 0xff;
+    const v2 = (x - b) & 0xff;
+    const v3 = (x - ((a + b) >> 1)) & 0xff;
+    const v4 = (x - pr) & 0xff;
+    rows[0][i] = v0; rows[1][i] = v1; rows[2][i] = v2; rows[3][i] = v3; rows[4][i] = v4;
+    hist[0][v0]++; hist[1][v1]++; hist[2][v2]++; hist[3][v3]++; hist[4][v4]++;
+  }
+  const logN = Math.log2(n);
+  const costs = new Float64Array(5);
+  for (let f = 0; f < 5; f++) {
+    let bits = 0;
+    const hf = hist[f];
+    for (let v = 0; v < 256; v++) {
+      const cnt = hf[v];
+      if (cnt) bits += cnt * (logN - Math.log2(cnt));
     }
-  } else {
-    for (let i = 0; i < n; i++) {
-      const a = i >= bpp ? cur[i - bpp] : 0;
-      const b = prev ? prev[i] : 0;
-      const c = (i >= bpp && prev) ? prev[i - bpp] : 0;
-      const pa = b - c < 0 ? c - b : b - c;
-      const pb = a - c < 0 ? c - a : a - c;
-      const pc = (a + b - 2 * c) < 0 ? 2 * c - a - b : a + b - 2 * c;
-      const pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
-      out[i] = (cur[i] - pr) & 0xff;
-    }
+    costs[f] = bits / 8;
   }
-  return out;
-}
-function sadScore(bytes) {
-  let s = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    const v = bytes[i];
-    s += v < 128 ? v : 256 - v;
-  }
-  return s;
-}
-const LOG2 = new Float64Array(257);
-for (let i = 1; i <= 256; i++) LOG2[i] = Math.log2(i);
-function entropyScore(bytes) {
-  // estimated bits for this row under a zero-order model, in bytes
-  const hist = new Uint32Array(256);
-  for (let i = 0; i < bytes.length; i++) hist[bytes[i]]++;
-  const n = bytes.length;
-  let bits = 0;
-  for (let v = 0; v < 256; v++) {
-    const c = hist[v];
-    if (c) bits += c * (LOG2[n] - LOG2[c]);
-  }
-  return bits / 8;
+  return { rows, costs };
 }
 
-// Build the filtered byte stream for one representation.
-// planes: Uint8Array of row-major pixel data, rowBytes bytes per row.
-// mode: 'sad' | 'entropy' | 'paeth'
-function buildFiltered(planes, w, h, bpp, mode) {
+// Build candidate filtered streams for one representation.
+// modes: 'ent' (per-row min entropy), 'fix0', 'fix2', 'fix4'.
+function buildCandidates(planes, w, h, bpp) {
   const rowBytes = w * bpp;
-  const out = new Uint8Array(h * (rowBytes + 1));
-  const cands = new Array(5);
+  const streamLen = h * (rowBytes + 1);
+  const streams = {
+    ent: new Uint8Array(streamLen),
+    fix0: new Uint8Array(streamLen),
+    fix2: new Uint8Array(streamLen),
+    fix4: new Uint8Array(streamLen),
+  };
   let prev = null;
   for (let y = 0; y < h; y++) {
     const cur = planes.subarray(y * rowBytes, (y + 1) * rowBytes);
+    const { rows, costs } = filterRowAll(cur, prev, bpp);
     let best = 0;
-    if (mode === 'paeth') {
-      best = 4;
-    } else {
-      let bestScore = Infinity;
-      for (let f = 0; f < 5; f++) {
-        const fb = filterRow(cur, prev, bpp, f);
-        cands[f] = fb;
-        const s = mode === 'sad' ? sadScore(fb) : entropyScore(fb);
-        if (s < bestScore) { bestScore = s; best = f; }
-      }
-    }
-    const fb = mode === 'paeth' ? filterRow(cur, prev, bpp, 4) : cands[best];
+    for (let f = 1; f < 5; f++) if (costs[f] < costs[best]) best = f;
     const o = y * (rowBytes + 1);
-    out[o] = best;
-    out.set(fb, o + 1);
+    streams.ent[o] = best;
+    streams.ent.set(rows[best], o + 1);
+    streams.fix0[o] = 0;
+    streams.fix0.set(rows[0], o + 1);
+    streams.fix2[o] = 2;
+    streams.fix2.set(rows[2], o + 1);
+    streams.fix4[o] = 4;
+    streams.fix4.set(rows[4], o + 1);
     prev = cur;
   }
-  return out;
+  // dedup identical streams
+  const uniq = [];
+  const names = Object.keys(streams);
+  for (let i = 0; i < names.length; i++) {
+    let dup = false;
+    for (let j = 0; j < i; j++) {
+      if (Buffer.compare(Buffer.from(streams[names[i]]), Buffer.from(streams[names[j]])) === 0) { dup = true; break; }
+    }
+    if (!dup) uniq.push(streams[names[i]]);
+  }
+  return uniq;
 }
 
 // ---------- PNG encode ----------
-function encodePng(w, h, colorType, filtered, plte, trns) {
+function encodePng(w, h, colorType, zdata, plte, trns) {
   const ihdr = new Uint8Array(13);
   const dv = new DataView(ihdr.buffer);
   dv.setUint32(0, w); dv.setUint32(4, h);
@@ -197,10 +194,24 @@ function encodePng(w, h, colorType, filtered, plte, trns) {
   ];
   if (plte) parts.push(chunk(new Uint8Array([0x50, 0x4c, 0x54, 0x45]), plte));
   if (trns) parts.push(chunk(new Uint8Array([0x74, 0x52, 0x4e, 0x53]), trns));
-  const z = deflateSync(filtered, { level: 9 });
-  parts.push(chunk(new Uint8Array([0x49, 0x44, 0x41, 0x54]), z));
+  parts.push(chunk(new Uint8Array([0x49, 0x44, 0x41, 0x54]), zdata));
   parts.push(chunk(new Uint8Array([0x49, 0x45, 0x4e, 0x44]), new Uint8Array(0)));
   return concat(parts);
+}
+
+// Deflate candidate filtered streams at level 9 and keep the smallest,
+// plus a Z_FILTERED try on the winner. (Level 1 ranking mis-ranks
+// streams whose level 9 win relies on long matches, so rank at 9.)
+function bestDeflate(streams) {
+  let best = null;
+  let bestStream = null;
+  for (const s of streams) {
+    const z = deflateSync(s, { level: 9 });
+    if (!best || z.length < best.length) { best = z; bestStream = s; }
+  }
+  const zf = deflateSync(bestStream, { level: 9, strategy: 1 });
+  if (zf.length < best.length) best = zf;
+  return best;
 }
 
 // ---------- analysis + representation choice ----------
@@ -223,14 +234,7 @@ function analyse(rgba) {
 function processImage(rgba, w, h) {
   const { colorMap, allGrey, allOpaque, paletteSize } = analyse(rgba);
   const n = w * h;
-  const candidates = [];
-  const addCandidate = (colorType, bpp, planes, plte, trns) => {
-    for (const mode of ['sad', 'entropy', 'paeth']) {
-      const filtered = buildFiltered(planes, w, h, bpp, mode);
-      candidates.push(encodePng(w, h, colorType, filtered, plte, trns));
-    }
-  };
-  // palette
+  const reps = [];
   if (paletteSize <= 256) {
     const plte = new Uint8Array(paletteSize * 3);
     const alphas = new Uint8Array(paletteSize);
@@ -248,32 +252,33 @@ function processImage(rgba, w, h) {
       const key = (rgba[i * 4] << 24) | (rgba[i * 4 + 1] << 16) | (rgba[i * 4 + 2] << 8) | rgba[i * 4 + 3];
       idx[i] = colorMap.get(key);
     }
-    addCandidate(3, 1, idx, plte, trns);
+    reps.push({ colorType: 3, bpp: 1, planes: idx, plte, trns });
   }
-  // grey
   if (allGrey && allOpaque) {
     const g = new Uint8Array(n);
     for (let i = 0; i < n; i++) g[i] = rgba[i * 4];
-    addCandidate(0, 1, g, null, null);
+    reps.push({ colorType: 0, bpp: 1, planes: g, plte: null, trns: null });
   }
-  // grey + alpha
   if (allGrey) {
     const ga = new Uint8Array(n * 2);
     for (let i = 0; i < n; i++) { ga[i * 2] = rgba[i * 4]; ga[i * 2 + 1] = rgba[i * 4 + 3]; }
-    addCandidate(4, 2, ga, null, null);
+    reps.push({ colorType: 4, bpp: 2, planes: ga, plte: null, trns: null });
   }
-  // RGB
   if (allOpaque) {
     const rgb = new Uint8Array(n * 3);
     for (let i = 0; i < n; i++) {
       rgb[i * 3] = rgba[i * 4]; rgb[i * 3 + 1] = rgba[i * 4 + 1]; rgb[i * 3 + 2] = rgba[i * 4 + 2];
     }
-    addCandidate(2, 3, rgb, null, null);
+    reps.push({ colorType: 2, bpp: 3, planes: rgb, plte: null, trns: null });
   }
-  // RGBA (always)
-  addCandidate(6, 4, rgba, null, null);
-  let best = candidates[0];
-  for (const c of candidates) if (c.length < best.length) best = c;
+  reps.push({ colorType: 6, bpp: 4, planes: rgba, plte: null, trns: null });
+  let best = null;
+  for (const r of reps) {
+    const streams = buildCandidates(r.planes, w, h, r.bpp);
+    const z = bestDeflate(streams);
+    const png = encodePng(w, h, r.colorType, z, r.plte, r.trns);
+    if (!best || png.length < best.length) best = png;
+  }
   return best;
 }
 
